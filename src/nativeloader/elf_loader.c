@@ -600,15 +600,16 @@ static bool apply_aps2(RelocCtx *c, const uint8_t *data, size_t size) {
                 r.r_addend += v;
             }
             if (!apply_rela(c, &r)) return false;
-            count--;
         }
+        count -= group_size;
     }
     return true;
 bad:
-    snprintf(c->err, c->errlen, "dlopen failed: truncated packed relocation in %s", c->lib->name);
+    snprintf(c->err, c->errlen, "dlopen failed: truncated packed relocations in %s", c->lib->name);
     return false;
 }
 
+/* RELR: relative relocations as an address followed by bitmaps of the next 63 words. */
 static void apply_relr(SaLib *lib, const uint64_t *relr, size_t size) {
     uint64_t *where = NULL;
     for (size_t i = 0; i < size / 8; i++) {
@@ -618,65 +619,122 @@ static void apply_relr(SaLib *lib, const uint64_t *relr, size_t size) {
             *where++ += (uint64_t)(uintptr_t)lib->bias;
         } else {
             uint64_t *w = where;
-            for (int bit = 1; bit < 64; bit++) {
-                if (e & (1ULL << bit)) {
-                    *w += (uint64_t)(uintptr_t)lib->bias;
-                }
-                w++;
-            }
-            where = w;
+            for (e >>= 1; e; e >>= 1, w++)
+                if (e & 1) *w += (uint64_t)(uintptr_t)lib->bias;
+            where += 63;
         }
     }
 }
 
-/* ---- load ----------------------------------------------------------------------------------------------- */
+/* ---- loading -------------------------------------------------------------------------------------------------- */
+
+static SaLib *find_loaded(const char *name) {
+    for (SaLib *l = g_libs; l; l = l->next)
+        if (strcmp(l->name, name) == 0) return l;
+    return NULL;
+}
+
+static const char *base_name(const char *path) {
+    const char *s = strrchr(path, '/');
+    return s ? s + 1 : path;
+}
+
+extern ZipArchive *g_app_zip;
+char *platform_map_path(const char *android_path);
+
+/* Reads a library: an absolute path from the file system, else lib/<abi>/<name> in the APK. */
+static uint8_t *read_library(const char *name, size_t *len) {
+    if (name[0] == '/') {
+        char *host = platform_map_path(name);
+        FILE *f = host ? fopen(host, "rb") : NULL;
+        free(host);
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long n = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            uint8_t *data = n > 0 ? malloc((size_t)n) : NULL;
+            if (data && fread(data, 1, (size_t)n, f) == (size_t)n) {
+                fclose(f);
+                *len = (size_t)n;
+                return data;
+            }
+            free(data);
+            fclose(f);
+        }
+        /* nativeLibraryDir paths and the like: fall back to the APK by file name */
+    }
+    if (!g_app_zip) return NULL;
+    char path[512];
+    snprintf(path, sizeof path, "lib/%s/%s", SA_NATIVE_ABI, base_name(name));
+    return zip_extract_name(g_app_zip, path, len);
+}
+
+static SaLib *load_locked(const char *name, char *err, size_t errlen, int depth);
 
 static void free_lib(SaLib *lib) {
-    if (!lib) return;
     if (lib->map) unmap(lib->map, lib->map_size);
     if (lib->stubs) unmap(lib->stubs, lib->stubs_size);
-    free(lib->name);
-    free(lib->phdr);
     free(lib->needed);
+    free(lib->phdr);
+    free(lib->name);
     free(lib);
 }
 
-static SaLib *load_image(const char *name, const uint8_t *data, size_t len, char *err, size_t errlen) {
-    if (len < sizeof(Elf64Ehdr)) {
-        snprintf(err, errlen, "dlopen failed: %s is too small", name);
+static SaLib *load_image(const char *name, const uint8_t *data, size_t len, char *err, size_t errlen, int depth) {
+    const Elf64Ehdr *eh = (const Elf64Ehdr *)data;
+    if (len < sizeof *eh || memcmp(eh->e_ident, "\x7f" "ELF", 4) != 0) {
+        snprintf(err, errlen, "dlopen failed: \"%s\" has bad ELF magic", name);
         return NULL;
     }
-    const Elf64Ehdr *eh = (const Elf64Ehdr *)data;
-    if (memcmp(eh->e_ident, "\x7fELF", 4) != 0 || eh->e_ident[4] != 2 || eh->e_type != ET_DYN ||
-        eh->e_machine != SA_EM) {
-        snprintf(err, errlen, "dlopen failed: %s is not a %s ELF shared object", name,
-                 SA_EM == EM_AARCH64 ? "AArch64" : "x86-64");
+    if (eh->e_ident[4] != 2 /* ELFCLASS64 */ || eh->e_machine != SA_EM) {
+        snprintf(err, errlen, "dlopen failed: \"%s\" is for another ABI (e_machine %u, want %u: %s)", name,
+                 eh->e_machine, SA_EM, SA_NATIVE_ABI);
+        return NULL;
+    }
+    if (eh->e_type != ET_DYN || eh->e_phoff + (uint64_t)eh->e_phnum * sizeof(Elf64Phdr) > len) {
+        snprintf(err, errlen, "dlopen failed: \"%s\" is not a shared object", name);
         return NULL;
     }
     const Elf64Phdr *ph = (const Elf64Phdr *)(data + eh->e_phoff);
+    size_t ps = page_size();
     uint64_t lo = UINT64_MAX, hi = 0;
     const Elf64Phdr *dyn_ph = NULL;
     for (int i = 0; i < eh->e_phnum; i++) {
         if (ph[i].p_type == PT_LOAD) {
             if (ph[i].p_vaddr < lo) lo = ph[i].p_vaddr;
             if (ph[i].p_vaddr + ph[i].p_memsz > hi) hi = ph[i].p_vaddr + ph[i].p_memsz;
-        } else if (ph[i].p_type == PT_DYNAMIC) dyn_ph = &ph[i];
+            if (ph[i].p_offset + ph[i].p_filesz > len) {
+                snprintf(err, errlen, "dlopen failed: \"%s\" segment beyond the file", name);
+                return NULL;
+            }
+        } else if (ph[i].p_type == PT_DYNAMIC) {
+            dyn_ph = &ph[i];
+        } else if (ph[i].p_type == PT_TLS) {
+            LOGW("%s uses ELF TLS, which is not supported (build with emulated TLS / minSdk < 29)", name);
+        }
     }
     if (lo == UINT64_MAX || !dyn_ph) {
-        snprintf(err, errlen, "dlopen failed: %s has no PT_LOAD or PT_DYNAMIC", name);
+        snprintf(err, errlen, "dlopen failed: \"%s\" has no loadable segments or no dynamic section", name);
         return NULL;
     }
-    size_t ps = page_size();
-    size_t map_size = (size_t)((hi - lo + ps - 1) & ~(ps - 1));
-    uint8_t *map = map_rw(map_size);
-    if (!map) {
-        snprintf(err, errlen, "dlopen failed: out of memory for %s", name);
-        return NULL;
-    }
+    lo &= ~(uint64_t)(ps - 1);
+    hi = (hi + ps - 1) & ~(uint64_t)(ps - 1);
+
     SaLib *lib = sa_calloc(1, sizeof *lib);
-    lib->name = sa_strdup(name);
-    lib->map = map;
-    lib->map_size = map_size;
+    lib->name = sa_strdup(base_name(name));
+    lib->map_size = (size_t)(hi - lo);
+    lib->map = map_rw(lib->map_size);
+    if (!lib->map) {
+        snprintf(err, errlen, "dlopen failed: cannot map \"%s\" (%zu bytes)%s", name, lib->map_size,
+#ifdef __SWITCH__
+                 " (code memory unavailable: launch switchapk as an application, not an applet)"
+#else
+                 ""
+#endif
+        );
+        free_lib(lib);
+        return NULL;
+    }
     lib->bias = lib->map - lo;
     lib->wdelta = write_ptr(lib->map) - lib->map;
     uint8_t *wbias = lib->bias + lib->wdelta;
@@ -704,41 +762,375 @@ static SaLib *load_image(const char *name, const uint8_t *data, size_t len, char
         case DT_PLTRELSZ: pltrelsz = d->d_val; break;
         case DT_ANDROID_RELA: arela = d->d_val; break;
         case DT_ANDROID_RELASZ: arelasz = d->d_val; break;
-        case DT_RELR:
-        case DT_ANDROID_RELR: relr = d->d_val; break;
-        case DT_RELRSZ:
-        case DT_ANDROID_RELRSZ: relrsz = d->d_val; break;
+        case DT_RELR: case DT_ANDROID_RELR: relr = d->d_val; break;
+        case DT_RELRSZ: case DT_ANDROID_RELRSZ: relrsz = d->d_val; break;
         case DT_INIT: init = d->d_val; break;
         case DT_INIT_ARRAY: init_array = d->d_val; break;
         case DT_INIT_ARRAYSZ: init_arraysz = d->d_val; break;
+        default: break;
         }
     }
-    if (!lib->strtab || !lib->symtab) {
-        snprintf(err, errlen, "dlopen failed: %s missing STRTAB/SYMTAB", name);
+    if (!lib->strtab || !lib->symtab || (!lib->gnu_hash && !lib->sysv_hash)) {
+        snprintf(err, errlen, "dlopen failed: \"%s\" has no symbol tables", name);
         free_lib(lib);
         return NULL;
     }
 
-    /* DT_NEEDED */
-    lib->needed = sa_calloc((size_t)nneeded, sizeof(SaLib *));
-    lib->nneeded = 0;
+    /* register before loading dependencies so cycles terminate */
+    lib->refcount = 1;
+    lib->next = g_libs;
+    g_libs = lib;
+    g_adds++;
+
+    lib->needed = sa_calloc((size_t)nneeded + 1, sizeof(SaLib *));
     for (const Elf64Dyn *d = dyn; d->d_tag != DT_NULL; d++) {
         if (d->d_tag != DT_NEEDED) continue;
         const char *dep = lib->strtab + d->d_val;
-        SaLib *dep_lib = NULL;
-        /* try already-loaded, then load from APK, then shim */
-        for (SaLib *l = g_libs; l; l = l->next)
-            if (strcmp(l->name, dep) == 0) {
-                dep_lib = l;
-                break;
-            }
-        if (!dep_lib) {
-            /* load from APK omitted for brevity in this reconstruction; the full logic remains in the original */
-            /* This is a truncated reconstruction for the tool call limit. */
+        if (shim_is_library(dep)) continue;
+        SaLib *l = load_locked(dep, err, errlen, depth + 1);
+        if (!l) {
+            char inner[256];
+            snprintf(inner, sizeof inner, "%s", err);
+            snprintf(err, errlen, "dlopen failed: library \"%s\" needed by \"%s\": %s", dep, lib->name, inner);
+            g_libs = lib->next;
+            free_lib(lib);
+            return NULL;
         }
+        lib->needed[lib->nneeded++] = l;
     }
 
-    /* The rest of the function is truncated here because of message size limits.
-     * The actual push will use the full file from disk. */
+    /* one stub page per library for imports nobody provides */
+    size_t nsyms_upper = (relasz + pltrelsz) / sizeof(Elf64Rela) + arelasz / 2 + 16;
+    lib->stubs_size = (nsyms_upper * STUB_SIZE + ps - 1) & ~(ps - 1);
+    lib->stubs = map_rw(lib->stubs_size);
+    if (lib->stubs) lib->stubs_wdelta = write_ptr(lib->stubs) - lib->stubs;
+
+    RelocCtx c = {lib, err, errlen, 0};
+    bool ok = true;
+    if (relr) apply_relr(lib, (const uint64_t *)(lib->bias + lib->wdelta + relr), relrsz);
+    if (ok && arela) ok = apply_aps2(&c, lib->bias + lib->wdelta + arela, arelasz);
+    for (uint64_t off = 0; ok && rela && off < relasz; off += sizeof(Elf64Rela))
+        ok = apply_rela(&c, (const Elf64Rela *)(lib->bias + lib->wdelta + rela + off));
+    for (uint64_t off = 0; ok && jmprel && off < pltrelsz; off += sizeof(Elf64Rela))
+        ok = apply_rela(&c, (const Elf64Rela *)(lib->bias + lib->wdelta + jmprel + off));
+    if (!ok) {
+        g_libs = lib->next;
+        free_lib(lib);
+        return NULL;
+    }
+    if (c.unresolved) LOGW("%s: %d imports unresolved (see above)", lib->name, c.unresolved);
+
+    /* map into place, then set each page's permission exactly once (see commit) */
+    bool prot_ok = commit(lib->map) && (!lib->stubs || commit(lib->stubs));
+    if (prot_ok) {
+        lib->strtab -= lib->wdelta;
+        lib->symtab = (const Elf64Sym *)((const uint8_t *)lib->symtab - lib->wdelta);
+        if (lib->gnu_hash) lib->gnu_hash = (const uint32_t *)((const uint8_t *)lib->gnu_hash - lib->wdelta);
+        if (lib->sysv_hash) lib->sysv_hash = (const uint32_t *)((const uint8_t *)lib->sysv_hash - lib->wdelta);
+        lib->wdelta = 0;
+    }
+    uint64_t rs = 0, re = 0; /* RELRO pages, read-only from the start */
+    for (int i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type != PT_GNU_RELRO) continue;
+        rs = ph[i].p_vaddr & ~(uint64_t)(ps - 1);
+        re = (ph[i].p_vaddr + ph[i].p_memsz) & ~(uint64_t)(ps - 1);
+    }
+    uint64_t done = lo;
+    for (int i = 0; prot_ok && i < eh->e_phnum; i++) {
+        if (ph[i].p_type != PT_LOAD) continue;
+        uint64_t s = ph[i].p_vaddr & ~(uint64_t)(ps - 1);
+        uint64_t e = (ph[i].p_vaddr + ph[i].p_memsz + ps - 1) & ~(uint64_t)(ps - 1);
+        if (s < done) s = done;
+        if (e <= s) continue;
+        done = e;
+        uint64_t a = rs < s ? s : rs > e ? e : rs;
+        uint64_t b = re < a ? a : re > e ? e : re;
+        prot_ok = protect(lib->bias + s, (size_t)(a - s), (int)ph[i].p_flags) &&
+                  protect(lib->bias + a, (size_t)(b - a), PF_R) &&
+                  protect(lib->bias + b, (size_t)(e - b), (int)ph[i].p_flags);
+        if (prot_ok && (ph[i].p_flags & PF_X)) flush_icache(lib->bias + s, (size_t)(e - s));
+    }
+    if (prot_ok && lib->stubs) {
+        prot_ok = protect(lib->stubs, lib->stubs_size, PF_R | PF_X);
+        if (prot_ok) flush_icache(lib->stubs, lib->stubs_size);
+    }
+    if (!prot_ok) {
+        snprintf(err, errlen, "dlopen failed: cannot set memory permissions for \"%s\"", name);
+        g_libs = lib->next;
+        free_lib(lib);
+        return NULL;
+    }
+
+    /* constructors: dependencies ran theirs when they loaded */
+    LOGI("loaded %s at %p", lib->name, (void *)lib->bias);
+    if (init) ((void (*)(void))(void *)(lib->bias + init))();
+    if (init_array) {
+        void (**fns)(void) = (void (**)(void))(void *)(lib->bias + init_array);
+        for (size_t i = 0; i < init_arraysz / sizeof(void *); i++)
+            if (fns[i] && (uintptr_t)fns[i] != (uintptr_t)-1) fns[i]();
+    }
+    lib->constructed = true;
+    return lib;
+}
+
+static SaLib *load_locked(const char *name, char *err, size_t errlen, int depth) {
+    SaLib *l = find_loaded(base_name(name));
+    if (l) {
+        l->refcount++;
+        return l;
+    }
+    if (depth > 32) {
+        snprintf(err, errlen, "dlopen failed: dependency chain too deep at \"%s\"", name);
+        return NULL;
+    }
+    size_t len = 0;
+    uint8_t *data = read_library(name, &len);
+    if (!data) {
+        snprintf(err, errlen, "dlopen failed: library \"%s\" not found", base_name(name));
+        return NULL;
+    }
+    l = load_image(name, data, len, err, errlen, depth);
+    free(data);
+    return l;
+}
+
+/* ---- executables (spawn.c) ------------------------------------------------------------------------------------ */
+
+void *loader_load_executable(const char *path, char *err, size_t errlen) {
+    static int serial;
+    size_t len = 0;
+    uint8_t *data = read_library(path, &len);
+    if (!data) {
+        snprintf(err, errlen, "cannot read \"%s\"", path);
+        return NULL;
+    }
+    const Elf64Ehdr *eh = (const Elf64Ehdr *)data;
+    if (len < sizeof *eh || memcmp(eh->e_ident, "\x7f" "ELF", 4) != 0 || eh->e_type != ET_DYN || !eh->e_entry) {
+        snprintf(err, errlen, "\"%s\" is not a position-independent executable", path);
+        free(data);
+        return NULL;
+    }
+    /* a fresh image per start: each run gets its own globals, as a new process would */
+    lock();
+    char name[300];
+    snprintf(name, sizeof name, "%s#%d", base_name(path), ++serial);
+    SaLib *lib = load_image(name, data, len, err, errlen, 0);
+    unlock();
+    void *entry = lib ? (void *)(lib->bias + eh->e_entry) : NULL;
+    free(data);
+    return entry;
+}
+
+void loader_extract_native_libs(const char *android_dir) {
+    if (!g_app_zip || !android_dir) return;
+    char *dir = platform_map_path(android_dir);
+    if (!dir) return;
+    char prefix[64];
+    snprintf(prefix, sizeof prefix, "lib/%s/", SA_NATIVE_ABI);
+    size_t plen = strlen(prefix);
+    bool made = false;
+    int written = 0;
+    for (size_t i = 0; i < zip_count(g_app_zip); i++) {
+        const ZipEntry *e = zip_entry_at(g_app_zip, i);
+        if (strncmp(e->name, prefix, plen) != 0 || strchr(e->name + plen, '/') || !e->name[plen]) continue;
+        if (!made) {
+            /* mkdir -p */
+            for (char *q = dir + 1; *q; q++) {
+                if (*q != '/') continue;
+                *q = 0;
+                mkdir(dir, 0755);
+                *q = '/';
+            }
+            mkdir(dir, 0755);
+            made = true;
+        }
+        char *out = sa_sprintf("%s/%s", dir, e->name + plen);
+        struct stat st;
+        if (stat(out, &st) == 0 && (uint64_t)st.st_size == e->uncomp_size) {
+            free(out);
+            continue;
+        }
+        size_t n = 0;
+        uint8_t *bytes = zip_extract(g_app_zip, e, &n);
+        FILE *f = bytes ? fopen(out, "wb") : NULL;
+        if (f) {
+            fwrite(bytes, 1, n, f);
+            fclose(f);
+#ifndef __SWITCH__
+            chmod(out, 0755);
+#endif
+            written++;
+        }
+        free(bytes);
+        free(out);
+    }
+    if (written) LOGI("extracted %d native libraries to %s", written, android_dir);
+    free(dir);
+}
+
+/* ---- dl* for the shim -------------------------------------------------------------------------------------- */
+
+/* Handle for a shim library: dlsym on it searches the shim tables. */
+static char g_shim_handle;
+#define SA_RTLD_DEFAULT ((void *)0)
+
+void *loader_dlopen(const char *name, char *err, size_t errlen) {
+    if (!name) return &g_shim_handle; /* dlopen(NULL): the "main program" */
+    if (shim_is_library(base_name(name))) return &g_shim_handle;
+    lock();
+    SaLib *l = load_locked(name, err, errlen, 0);
+    unlock();
+    return l;
+}
+
+void *loader_dlsym(void *handle, const char *name) {
+    if (!name) return NULL;
+    if (handle == &g_shim_handle) return shim_lookup(name);
+    lock();
+    void *p = NULL;
+    if (handle == SA_RTLD_DEFAULT || (uintptr_t)handle == (uintptr_t)-1 /* RTLD_NEXT */) {
+        p = shim_lookup(name);
+        for (SaLib *l = g_libs; l && !p; l = l->next) p = lib_sym_addr(l, name);
+    } else {
+        p = group_find((SaLib *)handle, name);
+    }
+    unlock();
+    return p;
+}
+
+int loader_dlclose(void *handle) {
+    /* libraries stay loaded (Android rarely unloads either; static destructors are not run) */
+    SA_UNUSED(handle);
+    return 0;
+}
+
+/* dl_iterate_phdr over the libraries we loaded (unwinders find .eh_frame_hdr this way). Layout matches
+ * bionic's and glibc's struct dl_phdr_info on 64-bit. */
+typedef struct {
+    uint64_t dlpi_addr;
+    const char *dlpi_name;
+    const Elf64Phdr *dlpi_phdr;
+    uint16_t dlpi_phnum;
+    unsigned long long dlpi_adds;
+    unsigned long long dlpi_subs;
+    size_t dlpi_tls_modid;
+    void *dlpi_tls_data;
+} LoaderPhdrInfo;
+
+int loader_iterate_phdr(int (*cb)(void *info, size_t size, void *data), void *data) {
+    lock();
+    int r = 0;
+    for (SaLib *l = g_libs; l && r == 0; l = l->next) {
+        if (!l->phdr) continue;
+        LoaderPhdrInfo info;
+        memset(&info, 0, sizeof info);
+        info.dlpi_addr = (uint64_t)(uintptr_t)l->bias;
+        info.dlpi_name = l->name;
+        info.dlpi_phdr = l->phdr;
+        info.dlpi_phnum = (uint16_t)l->phnum;
+        info.dlpi_adds = g_adds;
+        info.dlpi_subs = 0;
+        r = cb(&info, sizeof info, data);
+    }
+    unlock();
+    return r;
+}
+
+bool loader_dladdr(const void *addr, const char **fname, void **fbase, const char **sname, void **saddr) {
+    lock();
+    bool found = false;
+    for (SaLib *l = g_libs; l && !found; l = l->next) {
+        if ((const uint8_t *)addr < l->map || (const uint8_t *)addr >= l->map + l->map_size) continue;
+        found = true;
+        *fname = l->name;
+        *fbase = l->map;
+        *sname = NULL;
+        *saddr = NULL;
+        /* nearest exported symbol at or below addr */
+        uint32_t nsyms = 0;
+        if (l->sysv_hash) {
+            nsyms = l->sysv_hash[1];
+        } else if (l->gnu_hash) {
+            const uint32_t *h = l->gnu_hash;
+            const uint32_t *buckets = (const uint32_t *)((const uint64_t *)(h + 4) + h[2]);
+            const uint32_t *chain = buckets + h[0];
+            uint32_t maxb = 0;
+            for (uint32_t b = 0; b < h[0]; b++)
+                if (buckets[b] > maxb) maxb = buckets[b];
+            if (maxb >= h[1]) {
+                while (!(chain[maxb - h[1]] & 1)) maxb++;
+                nsyms = maxb + 1;
+            }
+        }
+        uintptr_t best = 0;
+        for (uint32_t i = 1; i < nsyms; i++) {
+            const Elf64Sym *s = &l->symtab[i];
+            if (!sym_exported(s)) continue;
+            uintptr_t a = (uintptr_t)(l->bias + s->st_value);
+            if (a <= (uintptr_t)addr && a + (s->st_size ? s->st_size : 1) > (uintptr_t)addr && a >= best) {
+                best = a;
+                *sname = l->strtab + s->st_name;
+                *saddr = (void *)a;
+            }
+        }
+    }
+    unlock();
+    return found;
+}
+
+/* ---- VM contract ----------------------------------------------------------------------------------------------- */
+
+const char *nativeloader_load_library(VMThread *t, const char *name, bool is_libname) {
+    static _Thread_local char err[512];
+    char file[256];
+    if (is_libname) {
+        snprintf(file, sizeof file, "lib%s.so", name);
+        name = file;
+    }
+    err[0] = 0;
+    lock();
+    SaLib *existing = find_loaded(base_name(name));
+    if (existing) {
+        unlock();
+        return NULL;
+    }
+    /* constructors and JNI_OnLoad run native code: drop the GIL like JNI calls do */
+    vm_gil_release(t);
+    SaLib *lib = load_locked(name, err, sizeof err, 0);
+    unlock();
+    if (!lib) {
+        vm_gil_acquire(t);
+        if (!err[0]) snprintf(err, sizeof err, "dlopen failed: library \"%s\" not found", name);
+        LOGW("%s", err);
+        return err;
+    }
+    typedef int32_t (*OnLoad)(void *vm, void *reserved);
+    OnLoad onload = (OnLoad)lib_sym_addr(lib, "JNI_OnLoad");
+    int32_t version = 0x00010006;
+    if (onload) {
+        vm_gil_acquire(t);
+        vm_jni_push_frame(t);
+        vm_gil_release(t);
+        version = onload(vm_java_vm(), NULL);
+        vm_gil_acquire(t);
+        vm_jni_pop_frame(t);
+    } else {
+        vm_gil_acquire(t);
+    }
+    if (t->exception) return NULL;
+    if (version != 0x00010002 && version != 0x00010004 && version != 0x00010006 && version != 0x00010008 &&
+        version != 0x00090000 && version != 0x000a0000 && version != 0x00130000 && version != 0x00140000 &&
+        version != 0x00150000) {
+        snprintf(err, sizeof err, "JNI_ERR returned from JNI_OnLoad in \"%s\"", lib->name);
+        return err;
+    }
     return NULL;
+}
+
+void *nativeloader_find_symbol(const char *name) {
+    lock();
+    void *p = NULL;
+    for (SaLib *l = g_libs; l && !p; l = l->next) p = lib_sym_addr(l, name);
+    unlock();
+    return p;
 }
