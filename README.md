@@ -4,7 +4,7 @@
 
 # switchapk
 
-Run Android apps on the Nintendo Switch.
+Run Android apps on the Nintendo Switch..
 
 switchapk is a homebrew app (NRO) for the Switch. It loads unmodified APKs
 and runs them with its own Android runtime, built from scratch:
