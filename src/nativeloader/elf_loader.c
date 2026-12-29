@@ -341,6 +341,25 @@ static void flush_icache(void *start, size_t len) {
 #endif
 }
 
+/* ---- bionic thread pointer ------------------------------------------------------------------------------ */
+
+/*
+ * Android arm64 code reads bionic's TLS slots through TPIDR_EL0; the stack
+ * protector takes its guard from slot 5 (offset 0x28). libnx does not use the
+ * register, so give each thread that runs APK code a small block of its own.
+ */
+void loader_thread_init(void) {
+#if defined(__SWITCH__) && defined(__aarch64__)
+    static __thread uint64_t slots[16];
+    uint64_t tp;
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
+    if (tp) return;
+    slots[0] = (uint64_t)(uintptr_t)slots;
+    slots[5] = 0x2d5a9c31e7b40000ull;
+    __asm__ volatile("msr tpidr_el0, %0" : : "r"((uint64_t)(uintptr_t)slots));
+#endif
+}
+
 /* ---- unresolved import stubs ------------------------------------------------------------------------------- */
 
 static SaMap g_trapped;
@@ -863,6 +882,7 @@ static SaLib *load_image(const char *name, const uint8_t *data, size_t len, char
 
     /* constructors: dependencies ran theirs when they loaded */
     LOGI("loaded %s at %p", lib->name, (void *)lib->bias);
+    loader_thread_init();
     if (init) ((void (*)(void))(void *)(lib->bias + init))();
     if (init_array) {
         void (**fns)(void) = (void (**)(void))(void *)(lib->bias + init_array);
@@ -1106,6 +1126,7 @@ const char *nativeloader_load_library(VMThread *t, const char *name, bool is_lib
     }
     typedef int32_t (*OnLoad)(void *vm, void *reserved);
     OnLoad onload = (OnLoad)lib_sym_addr(lib, "JNI_OnLoad");
+    loader_thread_init();
     int32_t version = 0x00010006;
     if (onload) {
         vm_gil_acquire(t);

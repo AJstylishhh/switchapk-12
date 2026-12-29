@@ -655,6 +655,18 @@ static int sh_attr_noop(void *a, ...) {
     return 0;
 }
 
+typedef struct {
+    void *(*fn)(void *);
+    void *arg;
+} ThreadStart;
+
+static void *sh_thread_start(void *p) {
+    ThreadStart s = *(ThreadStart *)p;
+    free(p);
+    loader_thread_init();
+    return s.fn(s.arg);
+}
+
 static int sh_pthread_create(pthread_t *out, const BionicAttr *attr, void *(*fn)(void *), void *arg) {
     pthread_attr_t a;
     pthread_attr_init(&a);
@@ -663,7 +675,11 @@ static int sh_pthread_create(pthread_t *out, const BionicAttr *attr, void *(*fn)
     pthread_attr_setstacksize(&a, stack);
     if (attr && (attr->flags & 1)) pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     nl_proc_wrap_thread(&fn, &arg); /* threads of a ProcessBuilder executable stay in its process */
-    int r = pthread_create(out, &a, fn, arg);
+    ThreadStart *start = sa_malloc(sizeof *start);
+    start->fn = fn;
+    start->arg = arg;
+    int r = pthread_create(out, &a, sh_thread_start, start);
+    if (r) free(start);
     pthread_attr_destroy(&a);
     return r;
 }
