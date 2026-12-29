@@ -59,8 +59,8 @@ void sa_vlog(int prio, const char *tag, const char *fmt, va_list ap) {
     }
     if (g_log_file) {
         fprintf(g_log_file, "%c/%s: %s\n", pc, tag ? tag : "", buf);
-        /* Flushing every line is slow on an SD card; warnings and errors are flushed at once. */
-        if (prio >= SA_LOG_WARN) fflush(g_log_file);
+        /* Every line is flushed while debugging a hard crash on Switch. */
+        fflush(g_log_file);
     }
     pthread_mutex_unlock(&g_log_lock);
 }
