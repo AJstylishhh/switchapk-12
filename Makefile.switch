@@ -126,29 +126,13 @@ clean:
 -include $(DEPS)
 
 # SD card layout: unzip build/switch/switchapk-sd.zip at the root of the SD card.
-# Every sample under tests/apps (a directory with AndroidManifest.xml) goes in switch/switchapk/apks.
-# Apps with native code (native/build.sh, needs clang and lld) are always rebuilt with arm64-v8a libraries
-# (NDK_ARM64=1): a host build only carries x86_64 ones.
-# FDROID=1 (the default) also adds the open-source corpus apps (tests/corpus/corpus.json) that
-# `tools/corpus.py fetch` has downloaded, checked against their pinned sha256. Proprietary corpus apps
-# are never packaged. FDROID=0 leaves them out.
-FDROID ?= 1
-SAMPLE_APPS := $(sort $(patsubst tests/apps/%/AndroidManifest.xml,%,$(wildcard tests/apps/*/AndroidManifest.xml)))
+# Creates switch/switchapk/switchapk.nro and an empty switch/switchapk/apks/ folder.
 SD := $(BUILD)/sd
 
 dist: $(BUILD)/switchapk.nro
 	rm -rf $(SD) $(BUILD)/switchapk-sd.zip
 	mkdir -p $(SD)/switch/switchapk/apks
 	cp $(BUILD)/switchapk.nro $(SD)/switch/switchapk/switchapk.nro
-	for app in $(SAMPLE_APPS); do \
-	    if [ -x tests/apps/$$app/native/build.sh ]; then \
-	        NDK_ARM64=1 ./tools/build_apk.sh tests/apps/$$app >/dev/null || exit 1; \
-	    elif [ ! -f build/apps/$$app/$$app.apk ]; then \
-	        ./tools/build_apk.sh tests/apps/$$app >/dev/null || exit 1; \
-	    fi; \
-	    cp build/apps/$$app/$$app.apk $(SD)/switch/switchapk/apks/; \
-	done
-	if [ "$(FDROID)" = 1 ]; then python3 tools/corpus.py dist $(SD)/switch/switchapk/apks || exit 1; fi
 	cd $(SD) && zip -qr -n .apk ../switchapk-sd.zip switch
 	@echo "$(BUILD)/switchapk-sd.zip: unzip at the root of the SD card"
 
