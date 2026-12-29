@@ -7,6 +7,7 @@
  * activation of the loop.
  */
 #include "vm.h"
+#include "../nativeloader/nativeloader.h"
 
 #include <math.h>
 
@@ -141,6 +142,7 @@ static void call_native(VMThread *t, Method *m, uint64_t *args) {
     if (m->native) {
         m->native(t, args, &ret);
     } else if (m->jni_fn || ((m->access & ACC_NATIVE) && vm_jni_bind(t, m))) {
+        loader_thread_init();
         ret = vm_jni_call(t, m, args);
     } else if (m->access & ACC_ABSTRACT) {
         char buf[512];
